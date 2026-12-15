@@ -1,14 +1,5 @@
 # wsllingling
 
-Lingling untuk WSL Ubuntu: rotasi lane `/64` dari blok `/56` Route64 lewat WireGuard (`wg-quick`), proxy lokal, dan watcher OpenCode.
-
-## Kebutuhan
-
-- WSL Ubuntu dengan systemd
-- Akun [Route64](https://manager.route64.org) + config WireGuard
-- `wireguard-tools`, Python 3.11+
-- `opencode` di PATH
-
 ## Setup
 
 ```bash
