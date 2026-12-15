@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Rotation script: pick an unused /64 in /56, add it to wg0, make it active.
+
+Usage:
+  lingling-rotate init            # first lane + state
+  lingling-rotate next            # rotate to next unused lane (manual)
+  lingling-rotate status          # JSON status
+  lingling-rotate list            # all lanes and used/spent state
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+from lingling_wsl import state
+from lingling_wsl.config import load_settings
+from lingling_wsl.events import EventLog
+from lingling_wsl.lanes import LaneManager
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="lingling-rotate")
+    parser.add_argument("--prefix", default=None)
+    parser.add_argument("--host-offset", type=int, default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init")
+    p_next = sub.add_parser("next")
+    p_next.add_argument("--reason", default="manual")
+    p_next.add_argument("--spend", action="store_true")
+    sub.add_parser("status")
+    sub.add_parser("list")
+    args = parser.parse_args(argv)
+
+    settings = load_settings(prefix=args.prefix)
+    os.makedirs(settings.data, exist_ok=True)
+    log = EventLog(settings.route_log)
+    manager = LaneManager(
+        prefix=settings.prefix,
+        interface=settings.interface,
+        state_path=settings.state_path,
+        log=log,
+        helper=settings.wg_helper,
+        host_offset=args.host_offset if args.host_offset is not None else settings.host_offset,
+    )
+
+    if args.command == "init":
+        lane = manager.init()
+        print(json.dumps({"active": lane, "prefix": manager.prefix, "lanes": len(manager.pool)}))
+        return 0
+    if args.command == "status":
+        print(json.dumps(manager.status(), indent=2))
+        return 0
+    if args.command == "list":
+        data = state.load(settings.state_path)
+        served = data.get("served") or {}
+        spent = set(data.get("spent") or [])
+        for i, lane in enumerate(manager.pool.lanes):
+            flags = []
+            if lane == data.get("active"):
+                flags.append("active")
+            if lane in spent:
+                flags.append("spent")
+            print(f"{i:3d} {lane} served={served.get(lane, 0)} {' '.join(flags)}".rstrip())
+        return 0
+    if args.command == "next":
+        old = manager.current()
+        if old is None:
+            old = manager.init()
+        try:
+            new = manager.rotate(old=old, reason=args.reason, spend_old=args.spend)
+        except Exception as exc:
+            print(f"lingling-rotate: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"old": old, "new": new, "prefix": manager.prefix, "reason": args.reason}))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Jalankan OpenCode --standalone dengan HTTP(S)_PROXY ke proxy lingling-wsl.
+# Proxy harus sudah berjalan (mis. `bin/lingling-wsl serve` di terminal lain),
+# atau gunakan `bin/lingling-wsl run` yang menyalakan proxy sekaligus.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HOST="${LINGLING_PROXY_HOST:-127.0.0.1}"
+PORT="${LINGLING_PROXY_PORT:-8787}"
+PROXY="http://${HOST}:${PORT}"
+NO_PROXY_VALUE="${LINGLING_NO_PROXY:-localhost,127.0.0.1,::1}"
+
+export HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" ALL_PROXY="$PROXY"
+export http_proxy="$PROXY" https_proxy="$PROXY" all_proxy="$PROXY"
+export NO_PROXY="$NO_PROXY_VALUE" no_proxy="$NO_PROXY_VALUE"
+unset OPENCODE_API_KEY OPENCODE_DISABLE_FREE_MODELS
+
+BIN="$(command -v opencode || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.opencode/bin/opencode" ]; then
+  BIN="$HOME/.opencode/bin/opencode"
+fi
+if [ -z "$BIN" ]; then
+  echo "opencode-wsl: opencode tidak ditemukan di PATH" >&2
+  exit 1
+fi
+
+exec "$BIN" --standalone "$@"

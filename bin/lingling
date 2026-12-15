@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Satu perintah ala `lingling` Windows:
+# - bila proxy lingling-wsl sudah berjalan, langsung buka OpenCode lewat proxy itu;
+# - bila belum, nyalakan tunnel proxy + watcher lalu buka OpenCode (--standalone).
+# Semua argumen diteruskan ke OpenCode.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+HOST="${LINGLING_PROXY_HOST:-127.0.0.1}"
+PORT="${LINGLING_PROXY_PORT:-8787}"
+DATA_DIR="${LINGLING_WSL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/lingling-wsl}"
+SESSION="$DATA_DIR/session.json"
+
+proxy_alive() {
+  python3 - "$SESSION" "$HOST" "$PORT" <<'PY'
+import json, os, socket, sys
+session_path, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    data = json.load(open(session_path, encoding="utf-8"))
+    pid = int(data.get("pid", 0))
+    os.kill(pid, 0)
+except Exception:
+    sys.exit(1)
+s = socket.socket()
+s.settimeout(0.5)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+if proxy_alive; then
+  exec "$ROOT/bin/opencode-wsl" "$@"
+fi
+exec "$ROOT/bin/lingling-wsl" run -- "$@"

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Root helper (installed at /usr/local/lib/lingling-wsl/wg-lane).
+# Only allows adding/removing a ::2 lane inside the configured routed prefix
+# on the configured WireGuard interface. Invoked through a narrow sudoers rule.
+set -euo pipefail
+IFS=$'\n\t'
+
+PREFIX_FILE="/etc/lingling-wsl/prefix"
+if [ ! -r "$PREFIX_FILE" ]; then
+  echo "wg-lane: $PREFIX_FILE tidak ada; jalankan setup-wsl.sh" >&2
+  exit 1
+fi
+
+PREFIX=""
+IFACE=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    PREFIX) PREFIX="$value" ;;
+    IFACE) IFACE="$value" ;;
+  esac
+done < "$PREFIX_FILE"
+
+if [ -z "$PREFIX" ] || [ -z "$IFACE" ]; then
+  echo "wg-lane: PREFIX/IFACE belum diset di $PREFIX_FILE" >&2
+  exit 1
+fi
+
+action="${1:-}"
+raw_lane="${2:-}"
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  echo "usage: wg-lane add|del <lane::2> | info" >&2
+  exit 2
+fi
+
+if [ "$action" = "info" ]; then
+  echo "prefix=$PREFIX iface=$IFACE"
+  exit 0
+fi
+
+if [ "$action" != "add" ] && [ "$action" != "del" ]; then
+  echo "wg-lane: aksi tidak dikenal: $action" >&2
+  exit 2
+fi
+
+if [ -z "$raw_lane" ]; then
+  echo "wg-lane: alamat lane wajib diisi" >&2
+  exit 2
+fi
+
+# Validate the lane belongs to the configured routed prefix and is ::2 in its /64.
+LANE="$(/usr/bin/python3 - "$PREFIX" "$raw_lane" <<'PY'
+import ipaddress
+import sys
+
+try:
+    net = ipaddress.ip_network(sys.argv[1].strip(), strict=False)
+    addr = ipaddress.ip_address(sys.argv[2].strip())
+except ValueError as exc:
+    raise SystemExit(f"wg-lane: alamat/prefix tidak valid: {exc}")
+if net.version != 6 or addr.version != 6:
+    raise SystemExit("wg-lane: hanya IPv6")
+if net.prefixlen > 64:
+    raise SystemExit("wg-lane: prefix harus /64 atau lebih besar")
+if addr not in net:
+    raise SystemExit("wg-lane: lane di luar prefix rotasi")
+if int(addr) & ((1 << 64) - 1) != 2:
+    raise SystemExit("wg-lane: lane harus berakhiran ::2 (host offset 2)")
+print(addr)
+PY
+)"
+
+if ! ip link show dev "$IFACE" >/dev/null 2>&1; then
+  echo "wg-lane: interface $IFACE belum aktif" >&2
+  exit 1
+fi
+
+if [ "$action" = "add" ]; then
+  if ip -6 addr show dev "$IFACE" | grep -qF "inet6 ${LANE}/64"; then
+    exit 0
+  fi
+  exec ip -6 addr add "${LANE}/64" dev "$IFACE"
+fi
+
+# del
+if ! ip -6 addr show dev "$IFACE" | grep -qF "inet6 ${LANE}/64"; then
+  exit 0
+fi
+exec ip -6 addr del "${LANE}/64" dev "$IFACE"
