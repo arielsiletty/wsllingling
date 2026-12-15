@@ -17,7 +17,7 @@ lingling
 Atau dari repo:
 
 ```bash
-bin/lingling-wsl run     # proxy + watcher + OpenCode --standalone
+bin/lingling-wsl run     # proxy + watcher +
 bin/lingling-wsl serve   # proxy + watcher saja
 ```
 
