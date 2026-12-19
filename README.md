@@ -1,6 +1,6 @@
 # wsllingling
 
-Lingling WSL2: rotasi lane WireGuard + proxy lokal untuk OpenCode (TUI / OC Mini) dan Claude Code.
+Lingling WSL2
 
 ## Cara pasang
 
@@ -17,7 +17,7 @@ sudo bash bin/setup-wsl.sh --config /path/ke/tunnel.conf --prefix 2001:db8:1234:
 bin/lingling
 ```
 
-Tanpa argumen akan muncul menu: TUI OpenCode, OC Mini, atau Claude.
+Tanpa argumen 
 
 Atau jalankan langsung:
 
