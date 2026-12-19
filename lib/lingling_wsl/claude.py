@@ -249,9 +249,10 @@ class ClaudeStack:
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "32000"
         )
         if not env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"):
-            # Gateway gratis menolak payload > ~186k karakter; batas konteks
-            # ~40k token membuat auto-compact Claude jalan sebelum batas itu.
-            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = "40000"
+            # Jangan pasang batas rendah: auto-compact Claude bisa thrashing
+            # (refill ke limit dalam beberapa turn). Payload ke gateway sudah
+            # diringkas bridge di atas maxInputChars.
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = "1048576"
         no_proxy = _merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
         env["NO_PROXY"] = no_proxy
         env["no_proxy"] = no_proxy

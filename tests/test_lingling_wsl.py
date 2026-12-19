@@ -1053,7 +1053,7 @@ class ClaudeStackTests(unittest.TestCase):
             self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", env)
             self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
             self.assertEqual(
-                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "40000"
+                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576"
             )
             self.assertIn("localhost", env["NO_PROXY"])
             self.assertIn("127.0.0.1", env["NO_PROXY"])
