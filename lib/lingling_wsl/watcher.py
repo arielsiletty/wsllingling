@@ -9,6 +9,7 @@ the provider limit is reached. A limit/429 error retires the lane immediately.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -91,6 +92,8 @@ class Watcher:
         day_cap: int = 200,
         poll: float = 0.5,
         initial_lane: str | None = None,
+        switch_path: Path | None = None,
+        switch_debounce: float | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.manager = manager
@@ -100,6 +103,21 @@ class Watcher:
         self.day_cap = day_cap
         self.poll_interval = poll
         self.active = initial_lane or proxy.lane
+        if switch_path is None:
+            switch_path = Path(manager.state_path).with_name("switch.jsonl")
+        self.switch_path = Path(switch_path)
+        if switch_debounce is None:
+            try:
+                retry_ms = float(os.environ.get("LINGLING_RETRY_DELAY_MS") or 1500)
+            except ValueError:
+                retry_ms = 1500.0
+            switch_debounce = max(0.05, min(0.75, retry_ms / 2000.0))
+        self.switch_debounce = max(0.0, float(switch_debounce))
+        self.switch_inode: tuple[int, int] | None = None
+        self.switch_offset = 0
+        self.switch_partial = b""
+        self.last_switch_rotate = -1e9
+        self._init_switch_cursor()
         self.served: dict[str, int] = dict(
             state.load(manager.state_path).get("served") or {}
         )
@@ -111,6 +129,78 @@ class Watcher:
         self.updated = 0
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
+
+    # --- plugin switch file ----------------------------------------------
+    def _init_switch_cursor(self) -> None:
+        """Abaikan isi lama saat watcher mulai; hanya sinyal baru diproses."""
+        try:
+            info = self.switch_path.stat()
+        except OSError:
+            self.switch_inode = None
+            self.switch_offset = 0
+            self.switch_partial = b""
+            return
+        self.switch_inode = (info.st_dev, info.st_ino)
+        self.switch_offset = info.st_size
+        self.switch_partial = b""
+
+    def _handle_switch(self, record: dict) -> None:
+        message = str(
+            record.get("message")
+            or record.get("note")
+            or record.get("type")
+            or "Free usage limit"
+        )
+        now = time.monotonic()
+        # Banyak sesi/agen bisa terkena limit di lane yang sama hampir
+        # bersamaan; satu rotasi sudah cukup. Sinyal dari retry setelah lane
+        # baru datang lagi setelah jeda retry, jadi tidak ikut terbuang.
+        if now - self.last_switch_rotate < self.switch_debounce:
+            return
+        self.last_switch_rotate = now
+        old = self.active
+        self.log.emit("limit", lane=old, note=message, source="plugin")
+        self.manager.mark_spent(old)
+        self._rotate(old, "limit", spend_old=True)
+
+    def _drain_switch(self) -> None:
+        try:
+            info = self.switch_path.stat()
+        except FileNotFoundError:
+            self.switch_inode = None
+            self.switch_offset = 0
+            self.switch_partial = b""
+            return
+        except OSError:
+            return
+        ident = (info.st_dev, info.st_ino)
+        if self.switch_inode != ident or info.st_size < self.switch_offset:
+            self.switch_inode = ident
+            self.switch_offset = 0
+            self.switch_partial = b""
+        if info.st_size == self.switch_offset:
+            return
+        try:
+            with open(self.switch_path, "rb") as handle:
+                handle.seek(self.switch_offset)
+                chunk = handle.read()
+        except OSError:
+            return
+        if not chunk:
+            return
+        self.switch_offset += len(chunk)
+        parts = (self.switch_partial + chunk).split(b"\n")
+        self.switch_partial = parts.pop()
+        for line in parts:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                self._handle_switch(record)
 
     # --- rotation ---------------------------------------------------------
     def _set_active(self, lane: str) -> None:
@@ -253,6 +343,7 @@ class Watcher:
 
     def poll(self) -> None:
         self._sync_active()
+        self._drain_switch()
         rows = self._rows()
         if rows:
             for row in rows:

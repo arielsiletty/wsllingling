@@ -14,13 +14,23 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import Settings, load_profile, load_settings, proxy_url, save_profile
+from .claude import DEFAULT_MODEL, ClaudeStack
+from .config import (
+    Settings,
+    load_profile,
+    load_settings,
+    proxy_url,
+    save_profile,
+    switch_file,
+)
 from .events import EventLog
 from .lanes import LaneManager
 from .proxy import Proxy
 from .watcher import Watcher
 
 NO_PROXY = "localhost,127.0.0.1,::1"
+CLAUDE_SENTINEL = "__claude__"
+OPENCODE_PLUGIN_DIR = Path(__file__).resolve().parent / "opencode_plugin"
 
 
 def interface_up(settings: Settings) -> bool:
@@ -52,7 +62,41 @@ def write_session(path: Path, data: dict | None) -> None:
     os.replace(tmp, path)
 
 
-def build_opencode_env(proxy: str, base: dict | None = None) -> dict:
+def _opencode_config_content(raw: str | None) -> str:
+    """Gabungkan plugin recovery lingling ke OPENCODE_CONFIG_CONTENT.
+
+    Config pengguna yang sudah ada dipertahankan; array `plugins` milik
+    OpenCode digabung dari config terbawah ke teratas, jadi menambahkan satu
+    entri di sini tidak menghapus plugin pengguna.
+    """
+    config: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            config = parsed
+    plugins = config.get("plugins")
+    if not isinstance(plugins, list):
+        plugins = []
+    path = str(OPENCODE_PLUGIN_DIR)
+    present = any(
+        item == path
+        or (isinstance(item, dict) and item.get("package") == path)
+        for item in plugins
+    )
+    if not present:
+        plugins.append(path)
+    config["plugins"] = plugins
+    return json.dumps(config)
+
+
+def build_opencode_env(
+    proxy: str,
+    base: dict | None = None,
+    switch_path: Path | None = None,
+) -> dict:
     env = dict(os.environ if base is None else base)
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         env[key] = proxy
@@ -63,6 +107,18 @@ def build_opencode_env(proxy: str, base: dict | None = None) -> dict:
     # disable the free models this setup is meant to route.
     for key in ("OPENCODE_API_KEY", "OPENCODE_DISABLE_FREE_MODELS"):
         env.pop(key, None)
+    switch = Path(switch_path) if switch_path is not None else switch_file()
+    try:
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.touch(exist_ok=True)
+    except OSError:
+        pass
+    env["LINGLING_SWITCH_FILE"] = str(switch)
+    if not env.get("LINGLING_RETRY_DELAY_MS"):
+        env["LINGLING_RETRY_DELAY_MS"] = "1500"
+    env["OPENCODE_CONFIG_CONTENT"] = _opencode_config_content(
+        env.get("OPENCODE_CONFIG_CONTENT")
+    )
     return env
 
 
@@ -74,6 +130,53 @@ def find_opencode() -> str:
     if fallback.exists():
         return str(fallback)
     raise RuntimeError("opencode tidak ditemukan di PATH")
+
+
+OPENCODE_SUBCOMMANDS = {
+    "mini",
+    "run",
+    "serve",
+    "session",
+    "models",
+    "mcp",
+    "auth",
+    "plugin",
+    "acp",
+    "api",
+    "debug",
+    "stats",
+    "service",
+    "reload",
+    "machine",
+    "pair",
+    "upgrade",
+    "update",
+    "uninstall",
+}
+
+
+def build_opencode_command(
+    binary: str, args: list[str], default_subcommand: str = "mini"
+) -> list[str]:
+    """Bangun argv OpenCode; tanpa subcommand eksplisit pakai `opencode mini`.
+
+    Penanda internal `tui` (dipakai menu `lingling`) dibuang agar OpenCode
+    dibuka tanpa subcommand alias TUI bawaan.
+    """
+    extra = list(args)
+    if extra and extra[0] == "tui":
+        extra = extra[1:]
+    elif not extra or (
+        extra[0] not in OPENCODE_SUBCOMMANDS
+        and extra[0] not in ("-h", "--help", "-v", "--version")
+    ):
+        extra.insert(0, default_subcommand)
+
+    cmd = [binary]
+    if "--standalone" not in extra:
+        cmd.append("--standalone")
+    cmd.extend(extra)
+    return cmd
 
 
 def _manager(settings: Settings, log: EventLog) -> LaneManager:
@@ -124,6 +227,7 @@ def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[s
         day_cap=settings.day_cap,
         poll=settings.watch_poll,
         initial_lane=active,
+        switch_path=switch_file(),
     )
     watcher.start()
     url = proxy.url
@@ -158,17 +262,32 @@ def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[s
     old_term = signal.signal(signal.SIGTERM, _signal)
 
     child: subprocess.Popen | None = None
+    claude_stack: ClaudeStack | None = None
     exit_code = 0
     try:
         if launch_opencode:
-            binary = find_opencode()
-            cmd = [binary]
-            if "--standalone" not in opencode_args:
-                cmd.append("--standalone")
-            cmd.extend(opencode_args)
-            env = build_opencode_env(url)
-            print("lingling-wsl: menjalankan OpenCode:", " ".join(cmd), flush=True)
-            child = subprocess.Popen(cmd, env=env)
+            if opencode_args and opencode_args[0] == CLAUDE_SENTINEL:
+                claude_model = (
+                    opencode_args[1] if len(opencode_args) > 1 else DEFAULT_MODEL
+                )
+                claude_extra = opencode_args[2:]
+                claude_stack = ClaudeStack(
+                    settings, claude_model, url, claude_extra
+                )
+                claude_stack.start()
+                print(
+                    "lingling-wsl: menjalankan Claude Code "
+                    f"(model {claude_model}, bridge 127.0.0.1:{claude_stack.port}) "
+                    "lewat proxy " + url,
+                    flush=True,
+                )
+                child = subprocess.Popen(claude_stack.command, env=claude_stack.env)
+            else:
+                binary = find_opencode()
+                cmd = build_opencode_command(binary, opencode_args)
+                env = build_opencode_env(url, switch_path=switch_file())
+                print("lingling-wsl: menjalankan OpenCode:", " ".join(cmd), flush=True)
+                child = subprocess.Popen(cmd, env=env)
             while child.poll() is None and not stop_event.is_set():
                 time.sleep(0.2)
             if child.poll() is None:
@@ -181,9 +300,14 @@ def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[s
         else:
             while not stop_event.is_set():
                 time.sleep(0.2)
+    except (RuntimeError, OSError) as exc:
+        print(f"lingling-wsl: {exc}", file=sys.stderr)
+        exit_code = 1
     finally:
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
+        if claude_stack is not None:
+            claude_stack.stop()
         watcher.stop()
         proxy.stop()
         write_session(settings.session_path, None)

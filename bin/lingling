@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Satu perintah ala `lingling` Windows:
-# - bila proxy lingling-wsl sudah berjalan, langsung buka OpenCode lewat proxy itu;
-# - bila belum, nyalakan tunnel proxy + watcher lalu buka OpenCode (--standalone).
-# Semua argumen diteruskan ke OpenCode.
+# - tanpa argumen di terminal: tanya antarmuka (TUI / OC Mini / Claude) lalu sesi
+#   (pilih sesi lama atau buat sesi baru) atau model gratis untuk Claude;
+# - bila proxy lingling-wsl sudah berjalan, langsung buka OpenCode/Claude lewat proxy itu;
+# - bila belum, nyalakan tunnel proxy + watcher lalu buka OpenCode/Claude (--standalone).
+# Semua argumen eksplisit diteruskan ke OpenCode tanpa menu.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 HOST="${LINGLING_PROXY_HOST:-127.0.0.1}"
@@ -30,6 +32,23 @@ finally:
     s.close()
 PY
 }
+
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ "${LINGLING_NO_MENU:-0}" != "1" ]; then
+  picked="$("$ROOT/bin/lingling-pick")" || exit $?
+  eval "set -- $picked"
+fi
+
+if [ "${1:-}" = "__claude__" ]; then
+  shift
+  MODEL="${1:-opencode/deepseek-v4.1-flash-free}"
+  if [ "$#" -gt 0 ]; then
+    shift
+  fi
+  if proxy_alive; then
+    exec "$ROOT/bin/lingling-claude" --model "$MODEL" -- "$@"
+  fi
+  exec "$ROOT/bin/lingling-wsl" run -- __claude__ "$MODEL" "$@"
+fi
 
 if proxy_alive; then
   exec "$ROOT/bin/opencode-wsl" "$@"

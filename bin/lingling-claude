@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Jalankan Claude Code lewat bridge Anthropic -> OpenCode gateway.
+
+Dipakai saat proxy lingling-wsl sudah berjalan di 127.0.0.1:8787.
+Jika proxy belum berjalan, `bin/lingling` memakai `lingling-wsl run` yang
+menyalakan proxy + watcher sekaligus.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+from lingling_wsl.claude import DEFAULT_MODEL, run_claude_stack
+from lingling_wsl.config import load_settings, proxy_url
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="lingling-claude")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--proxy", default=None)
+    parser.add_argument("claude_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    extra = list(args.claude_args)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    try:
+        settings = load_settings()
+    except RuntimeError as exc:
+        print(f"lingling-claude: {exc}", file=sys.stderr)
+        return 1
+    proxy = args.proxy or proxy_url(settings)
+    return run_claude_stack(settings, args.model, proxy, extra)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,26 +1,58 @@
-#!/usr/bin/env bash
-# Jalankan OpenCode --standalone dengan HTTP(S)_PROXY ke proxy lingling-wsl.
-# Proxy harus sudah berjalan (mis. `bin/lingling-wsl serve` di terminal lain),
-# atau gunakan `bin/lingling-wsl run` yang menyalakan proxy sekaligus.
-set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST="${LINGLING_PROXY_HOST:-127.0.0.1}"
-PORT="${LINGLING_PROXY_PORT:-8787}"
-PROXY="http://${HOST}:${PORT}"
-NO_PROXY_VALUE="${LINGLING_NO_PROXY:-localhost,127.0.0.1,::1}"
+#!/usr/bin/env python3
+"""Jalankan OpenCode --standalone dengan proxy + plugin recovery lingling-wsl.
 
-export HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" ALL_PROXY="$PROXY"
-export http_proxy="$PROXY" https_proxy="$PROXY" all_proxy="$PROXY"
-export NO_PROXY="$NO_PROXY_VALUE" no_proxy="$NO_PROXY_VALUE"
-unset OPENCODE_API_KEY OPENCODE_DISABLE_FREE_MODELS
+Proxy harus sudah berjalan (mis. `bin/lingling-wsl serve` di terminal lain),
+atau gunakan `bin/lingling-wsl run` yang menyalakan proxy sekaligus.
+"""
+from __future__ import annotations
 
-BIN="$(command -v opencode || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.opencode/bin/opencode" ]; then
-  BIN="$HOME/.opencode/bin/opencode"
-fi
-if [ -z "$BIN" ]; then
-  echo "opencode-wsl: opencode tidak ditemukan di PATH" >&2
-  exit 1
-fi
+import os
+import sys
+from pathlib import Path
 
-exec "$BIN" --standalone "$@"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+from lingling_wsl.cli import OPENCODE_SUBCOMMANDS, build_opencode_env, find_opencode
+from lingling_wsl.config import switch_file
+
+NO_PROXY = "localhost,127.0.0.1,::1"
+
+
+def normalize_args(args: list[str]) -> list[str]:
+    # `tui` adalah penanda internal dari `lingling` agar OpenCode dibuka tanpa
+    # subcommand (TUI bawaan). Default tanpa argumen tetap `opencode mini`.
+    if args and args[0] == "tui":
+        return args[1:]
+    if not args:
+        return ["mini"]
+    if args[0] not in OPENCODE_SUBCOMMANDS and args[0] not in (
+        "-h",
+        "--help",
+        "-v",
+        "--version",
+    ):
+        return ["mini", *args]
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    host = os.environ.get("LINGLING_PROXY_HOST", "127.0.0.1")
+    port = os.environ.get("LINGLING_PROXY_PORT", "8787")
+    proxy = f"http://{host}:{port}"
+    no_proxy = os.environ.get("LINGLING_NO_PROXY", NO_PROXY)
+    try:
+        binary = find_opencode()
+    except RuntimeError as exc:
+        print(f"opencode-wsl: {exc}", file=sys.stderr)
+        return 1
+    env = build_opencode_env(proxy, switch_path=switch_file())
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
+    args = normalize_args(list(sys.argv[1:] if argv is None else argv))
+    os.execvpe(binary, [binary, "--standalone", *args], env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

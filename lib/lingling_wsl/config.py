@@ -145,3 +145,8 @@ def proxy_url(settings: Settings) -> str:
     if ":" in host and not host.startswith("["):
         host = "[" + host + "]"
     return f"http://{host}:{settings.proxy_port}"
+
+
+def switch_file() -> Path:
+    """File sinyal dari plugin OpenCode ke watcher untuk rotasi cepat."""
+    return data_dir() / "switch.jsonl"
