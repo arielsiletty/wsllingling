@@ -25,16 +25,25 @@ def _default_add(helper: str) -> AddFn:
                 cmd, capture_output=True, text=True, timeout=20, check=False
             )
         except FileNotFoundError as exc:
-            raise RuntimeError(f"helper tidak ditemukan: {helper}") from exc
+            raise RuntimeError(
+                f"helper tidak ditemukan: {helper}; jalankan bin/setup-wsl.sh dulu"
+            ) from exc
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("timeout saat menambah lane ke wg0") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
+            # Jangan menyuruh `setup-wsl.sh` untuk semua kegagalan: bisa jadi
+            # tunnel sedang down atau ip addr add gagal, bukan setup belum ada.
+            hint = ""
+            lowered = detail.lower()
+            if "interface" in lowered and "belum aktif" in lowered:
+                hint = "; nyalakan tunnel dulu: sudo wg-quick up wg0"
             raise RuntimeError(
                 "gagal menambah lane "
                 + lane
-                + " ke wg0 (jalankan bin/setup-wsl.sh dulu): "
-                + detail
+                + " ke wg0: "
+                + (detail or f"helper exit {proc.returncode}")
+                + hint
             )
     return add
 

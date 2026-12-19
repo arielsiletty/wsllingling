@@ -16,6 +16,13 @@ const RETRY_DELAY_MS = (() => {
   const raw = Number(process.env.LINGLING_RETRY_DELAY_MS || 1500)
   return Number.isFinite(raw) && raw >= 0 ? Math.ceil(raw) : 1500
 })()
+// OpenCode melaporkan 429 pertama sebagai attempt=2. Batasi retry otomatis
+// (default: satu kali) supaya 429 yang ternyata global/terkait isi request
+// tidak merotasi lane terus-menerus sampai /56 habis.
+const MAX_RETRY_ATTEMPT = (() => {
+  const raw = Number(process.env.LINGLING_MAX_RETRY_ATTEMPTS || 2)
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 2
+})()
 const LIMIT_MARKERS = [
   "free usage limit",
   "free-limit",
@@ -121,6 +128,13 @@ export default {
           if (!isFreeLimit(error)) return
           const sessionID = String(event?.sessionID || "")
           const attempt = Number(event?.attempt) || 0
+          if (attempt > MAX_RETRY_ATTEMPT) {
+            console.error(
+              `[lingling] free limit attempt ${attempt} > ${MAX_RETRY_ATTEMPT}; ` +
+                "retry otomatis dihentikan agar lane tidak habis",
+            )
+            return
+          }
           sendLimit(sessionID, attempt, error, lastSignal)
           // Watcher merotasi lane + switch proxy saat menerima sinyal di atas;
           // delay memberi waktu itu terjadi sebelum OpenCode mengirim ulang.

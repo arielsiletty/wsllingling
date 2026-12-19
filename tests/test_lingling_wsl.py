@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.client
 import http.server
 import io
 import json
 import os
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -35,6 +37,16 @@ PREFIX = "2a11:6c7:1107:6600::/56"
 
 def read_events(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def string_chars(value) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(string_chars(item) for item in value)
+    if isinstance(value, dict):
+        return sum(string_chars(item) for item in value.values())
+    return 0
 
 
 class FakeProxy:
@@ -343,7 +355,7 @@ class WatcherTests(unittest.TestCase):
         done101 = [e for e in events if e["kind"] == "done"][-1]
         self.assertEqual(done101["lane"], "2a11:6c7:1107:6601::2")
 
-    def test_limit_error_spends_lane_and_rotates_immediately(self) -> None:
+    def test_limit_error_rotates_without_spending_unproven_lane(self) -> None:
         t = state.now_ms() + 10_000
         self.add_message(
             "msg_limit",
@@ -361,9 +373,28 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(len(switches), 1)
         self.assertEqual(switches[0]["reason"], "limit")
         data = state.load(self.dir / "route-state.json")
-        self.assertIn(self.active, data["spent"])
+        # Lane belum pernah melayani request sukses: jangan di-spend permanen.
+        self.assertNotIn(self.active, data["spent"])
         self.assertEqual(data["active"], "2a11:6c7:1107:6601::2")
         self.assertEqual(data["served"].get(self.active, 0), 0)
+
+    def test_limit_error_spends_proven_lane_and_rotates(self) -> None:
+        t = state.now_ms() + 10_000
+        self.add_message("msg_ok", t, t + 100)
+        self.watcher.poll()
+        self.assertEqual(self.watcher.active, self.active)
+        self.assertEqual(self.watcher.served.get(self.active), 1)
+        self.add_message(
+            "msg_limit",
+            t + 2000,
+            t + 2200,
+            finish="error",
+            error={"type": "provider.free-limit", "message": "Free usage limit reached"},
+        )
+        self.watcher.poll()
+        data = state.load(self.dir / "route-state.json")
+        self.assertIn(self.active, data["spent"])
+        self.assertEqual(data["active"], "2a11:6c7:1107:6601::2")
 
     def test_day_cap_marks_spent(self) -> None:
         self.watcher.soft_cap = 1000
@@ -393,19 +424,42 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(switches[0]["reason"], "limit")
         self.assertEqual(self.proxy.lane, "2a11:6c7:1107:6601::2")
         data = state.load(self.dir / "route-state.json")
-        self.assertIn(self.active, data["spent"])
+        # Lane belum terbukti melayani -> rotasi tanpa spend permanen.
+        self.assertNotIn(self.active, data["spent"])
         self.assertEqual(data["active"], "2a11:6c7:1107:6601::2")
 
-        # Sinyal retry berikutnya (setelah jeda debounce) merotasi lagi.
+        # Sinyal berikutnya setelah debounce tidak boleh merotasi lagi sebelum
+        # ada request sukses; breaker mencatat wall dan lane tetap.
         self.watcher.last_switch_rotate = -1e9
         with switch.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"sessionID": "ses_a", "attempt": 3, "message": "limit A2"}) + "\n")
         self.watcher.poll()
         events = read_events(self.dir / "route.log")
         switches = [e for e in events if e["kind"] == "switch"]
+        walls = [e for e in events if e["kind"] == "wall"]
+        self.assertEqual(len(switches), 1)
+        self.assertTrue(walls)
+        self.assertIn("dihentikan", walls[-1]["note"])
+        self.assertEqual(self.proxy.lane, "2a11:6c7:1107:6601::2")
+
+        # Request sukses di lane 6601 mereset breaker dan membuktikan lane.
+        t = state.now_ms() + 10_000
+        self.add_message("msg_ok_6601", t, t + 100)
+        self.watcher.poll()
+        self.assertEqual(self.watcher.consecutive_limit_rotations, 0)
+        self.assertEqual(self.watcher.served.get("2a11:6c7:1107:6601::2"), 1)
+        self.watcher.last_switch_rotate = -1e9
+        with switch.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"sessionID": "ses_a", "attempt": 4, "message": "limit A3"}) + "\n")
+        self.watcher.poll()
+        events = read_events(self.dir / "route.log")
+        switches = [e for e in events if e["kind"] == "switch"]
         self.assertEqual(len(switches), 2)
         self.assertEqual(switches[1]["lane"], "2a11:6c7:1107:6602::2")
         self.assertEqual(self.proxy.lane, "2a11:6c7:1107:6602::2")
+        data = state.load(self.dir / "route-state.json")
+        # Lane 6601 sudah terbukti melayani, jadi kali ini di-spend.
+        self.assertIn("2a11:6c7:1107:6601::2", data["spent"])
 
 
 class OpenCodeEnvTests(unittest.TestCase):
@@ -585,6 +639,124 @@ class OpenCodePluginTests(unittest.TestCase):
                 self.assertTrue(lines)
                 self.assertTrue(lines[0].get("sessionID"))
                 self.assertIn("Free usage limit", lines[0].get("message", ""))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+    def test_free_limit_retry_cap_prevents_endless_loop(self) -> None:
+        try:
+            binary = claude.find_opencode_binary()
+        except RuntimeError as exc:
+            self.skipTest(str(exc))
+
+        requests: list[dict] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = {}
+                requests.append(body)
+                if not body.get("tools"):
+                    payload = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {"role": "assistant", "content": "Judul"},
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                payload = json.dumps(
+                    {
+                        "error": {
+                            "type": "FreeUsageLimitError",
+                            "message": "Free usage limit reached. Free models work in OpenCode",
+                        }
+                    }
+                ).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for rel in (".config/opencode", ".local/share", ".cache", ".local/state"):
+                    (root / rel).mkdir(parents=True, exist_ok=True)
+                switch = root / "data" / "switch.jsonl"
+                port = server.server_address[1]
+                provider_config = {
+                    "providers": {
+                        "mock": {
+                            "name": "Mock",
+                            "package": "@opencode/ai/providers/openai-compatible",
+                            "settings": {
+                                "baseURL": f"http://127.0.0.1:{port}/v1",
+                                "apiKey": "x",
+                                "encoding": "none",
+                            },
+                            "models": {
+                                "mock": {
+                                    "name": "Mock",
+                                    "limit": {"context": 32000, "output": 8000},
+                                }
+                            },
+                        }
+                    }
+                }
+                base_env = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "HOME": str(root),
+                    "XDG_CONFIG_HOME": str(root / ".config"),
+                    "XDG_DATA_HOME": str(root / ".local/share"),
+                    "XDG_CACHE_HOME": str(root / ".cache"),
+                    "XDG_STATE_HOME": str(root / ".local/state"),
+                    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                    "OPENCODE_CONFIG_CONTENT": json.dumps(provider_config),
+                    "LINGLING_RETRY_DELAY_MS": "250",
+                }
+                env = cli.build_opencode_env(
+                    "http://127.0.0.1:9", base=base_env, switch_path=switch
+                )
+                proc = subprocess.run(
+                    [binary, "run", "--standalone", "--model", "mock/mock", "halo"],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                primary = [r for r in requests if r.get("tools")]
+                self.assertEqual(len(primary), 2)
+                lines = [
+                    json.loads(line)
+                    for line in switch.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(lines[0].get("attempt"), 2)
         finally:
             server.shutdown()
             server.server_close()
@@ -881,7 +1053,7 @@ class ClaudeStackTests(unittest.TestCase):
             self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", env)
             self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
             self.assertEqual(
-                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576"
+                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "40000"
             )
             self.assertIn("localhost", env["NO_PROXY"])
             self.assertIn("127.0.0.1", env["NO_PROXY"])
@@ -889,6 +1061,167 @@ class ClaudeStackTests(unittest.TestCase):
             self.assertIn("example.com", env["NO_PROXY"])
             self.assertEqual(env["NO_PROXY"], env["no_proxy"])
             self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000")
+
+
+class ShutdownTests(unittest.TestCase):
+    def make_settings(self, tmp: Path) -> claude.Settings:
+        data = tmp / "data"
+        data.mkdir()
+        return claude.Settings(
+            prefix=PREFIX,
+            interface="wg0",
+            proxy_host="127.0.0.1",
+            proxy_port=8787,
+            soft_cap=100,
+            day_cap=200,
+            watch_poll=0.5,
+            host_offset=2,
+            data=data,
+            route_log=data / "route.log",
+            state_path=data / "route-state.json",
+            session_path=data / "session.json",
+            opencode_db=data / "opencode.db",
+            wg_helper="/usr/local/lib/lingling-wsl/wg-lane",
+            prefix_file="/etc/lingling-wsl/prefix",
+        )
+
+    def test_run_session_sigint_stops_cleanly_without_lane_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self.make_settings(Path(tmp))
+            flags = {"proxy": False, "watcher": False, "stack": False}
+
+            class FakeProxy:
+                def __init__(self, host, port, lane, emit):
+                    self.url = f"http://{host}:{port}"
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    flags["proxy"] = True
+
+            class FakeWatcher:
+                def __init__(self, *args, **kwargs):
+                    self.active = kwargs.get("initial_lane", "laneA")
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    flags["watcher"] = True
+
+            class FakeStack:
+                def __init__(self, settings, model, url, extra):
+                    self.model = model
+                    self.port = 9999
+                    self.command = ["claude", *extra]
+                    self.env = {}
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    flags["stack"] = True
+
+            class FakeChild:
+                def __init__(self):
+                    self.returncode = None
+                    self.terminated = False
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminated = True
+                    self.returncode = -15
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        time.sleep(0.02)
+                        self.returncode = 0
+                    return self.returncode
+
+                def kill(self):
+                    self.returncode = -9
+
+            child = FakeChild()
+            fake_manager = mock.Mock()
+            fake_manager.ensure_active.return_value = "laneA"
+            fake_manager.pool = list(range(256))
+            out = io.StringIO()
+            err = io.StringIO()
+            timer = threading.Timer(0.15, lambda: os.kill(os.getpid(), signal.SIGINT))
+            timer.start()
+            try:
+                with mock.patch.object(cli, "interface_up", return_value=True), \
+                    mock.patch.object(cli, "_manager", return_value=fake_manager), \
+                    mock.patch.object(cli, "Proxy", FakeProxy), \
+                    mock.patch.object(cli, "Watcher", FakeWatcher), \
+                    mock.patch.object(cli, "ClaudeStack", FakeStack), \
+                    mock.patch.object(cli.subprocess, "Popen", return_value=child), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.run_session(
+                        settings,
+                        True,
+                        [cli.CLAUDE_SENTINEL, "opencode/test-free", "--print", "hi"],
+                    )
+            finally:
+                timer.cancel()
+            self.assertEqual(code, 130)
+            self.assertTrue(child.terminated)
+            self.assertTrue(flags["proxy"])
+            self.assertTrue(flags["watcher"])
+            self.assertTrue(flags["stack"])
+            text = (out.getvalue() + err.getvalue()).lower()
+            self.assertNotIn("wg0 belum aktif", text)
+            self.assertNotIn("lane habis", text)
+            self.assertNotIn("semua lane", text)
+            self.assertNotIn("spent=", text)
+
+    def test_run_claude_stack_keyboardinterrupt_is_clean_cancel(self) -> None:
+        flags = {"stopped": False}
+
+        class FakeStack:
+            def __init__(self, settings, model, proxy_url, claude_args):
+                self.model = model
+                self.port = 9998
+                self.command = ["claude", *(claude_args or [])]
+                self.env = {}
+
+            def start(self):
+                pass
+
+            def stop(self):
+                flags["stopped"] = True
+
+        class FakeChild:
+            def __init__(self):
+                self.calls = 0
+                self.terminated = False
+
+            def wait(self, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise KeyboardInterrupt
+                return -15
+
+            def terminate(self):
+                self.terminated = True
+
+        child = FakeChild()
+        err = io.StringIO()
+        with mock.patch.object(claude, "ClaudeStack", FakeStack), \
+            mock.patch.object(claude.subprocess, "Popen", return_value=child), \
+            contextlib.redirect_stderr(err):
+            code = claude.run_claude_stack(
+                None, "opencode/test-free", "http://127.0.0.1:8787", ["--print", "hi"]
+            )
+        self.assertEqual(code, 130)
+        self.assertTrue(child.terminated)
+        self.assertTrue(flags["stopped"])
+        text = err.getvalue().lower()
+        self.assertNotIn("wg0", text)
+        self.assertNotIn("semua lane", text)
 
 
 class BridgeTests(unittest.TestCase):
@@ -942,14 +1275,17 @@ class BridgeTests(unittest.TestCase):
                 requests.append(body)
                 result = responder(len(requests), body, self.headers)
                 status, headers, payload = result
-                self.send_response(status)
-                for key, value in headers.items():
-                    self.send_header(key, value)
-                if isinstance(payload, str):
-                    payload = payload.encode("utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.send_response(status)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    if isinstance(payload, str):
+                        payload = payload.encode("utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = self.server.server_address[1]
@@ -977,7 +1313,7 @@ class BridgeTests(unittest.TestCase):
                 "LINGLING_BRIDGE_PROXY": "",
                 "LINGLING_STATE_PATH": str(self.state_path),
                 "LINGLING_ROTATE_SYNC_MS": "40",
-                "LINGLING_BRIDGE_MAX_ROTATIONS": "2",
+                "LINGLING_BRIDGE_MAX_ROTATIONS": "1",
             }
         )
         if extra_env:
@@ -1507,6 +1843,259 @@ class BridgeTests(unittest.TestCase):
             json.loads(self.state_path.read_text(encoding="utf-8"))["active"],
             "laneB",
         )
+
+    def write_rotate_script(self, name: str, args_log: Path, lanes=("laneB", "laneC")):
+        script = self.dir / name
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"p = {str(self.state_path)!r}\n"
+            f"log = {str(args_log)!r}\n"
+            "args = sys.argv[1:]\n"
+            "open(log, 'a', encoding='utf-8').write(json.dumps(args) + '\\n')\n"
+            "d = json.load(open(p))\n"
+            "old = d.get('active')\n"
+            "if '--spend' in args and old and old not in d.setdefault('spent', []):\n"
+            "    d['spent'].append(old)\n"
+            f"lanes = {list(lanes)!r}\n"
+            "new = lanes[1] if old == lanes[0] else lanes[0]\n"
+            "d['active'] = new\n"
+            "d['last'] = new\n"
+            "json.dump(d, open(p, 'w'))\n"
+            "print(json.dumps({'old': old, 'new': new}))\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def test_large_payload_is_trimmed_before_upstream(self) -> None:
+        def responder(_count, _body, _headers):
+            payload = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "RINGKAS_OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            }
+            return (200, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(
+            port,
+            {
+                "LINGLING_BRIDGE_MAX_INPUT_CHARS": "4000",
+                "LINGLING_ROTATE_BIN": str(rotate),
+            },
+        )
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "sys " + "S" * 400}],
+            "messages": [
+                {"role": "user", "content": "awal"},
+                {"role": "assistant", "content": [{"type": "text", "text": "lama"}]},
+                {"role": "user", "content": "tolong baca"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "Read",
+                            "input": {"file_path": "/tmp/besar.txt"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": "B" * 20000,
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "pertanyaan terakhir"}],
+                },
+            ],
+            "tools": [
+                {
+                    "name": "Read",
+                    "description": "Read a file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                    },
+                }
+            ],
+        }
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        self.assertEqual(json.loads(data)["content"][0]["text"], "RINGKAS_OK")
+        upstream = self.requests[-1]
+        self.assertLessEqual(string_chars(upstream), 4000)
+        serialized = json.dumps(upstream)
+        self.assertIn("pertanyaan terakhir", serialized)
+        self.assertFalse(args_log.exists(), "payload besar tidak boleh memicu rotasi lane")
+
+    def test_repeated_429_trips_breaker_without_spending_lanes(self) -> None:
+        def responder(_count, _body, _headers):
+            payload = {
+                "type": "error",
+                "error": {
+                    "type": "FreeUsageLimitError",
+                    "message": "Free usage limit reached. Free models work in OpenCode",
+                },
+            }
+            return (429, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(
+            port,
+            {
+                "LINGLING_BRIDGE_MAX_ROTATIONS": "1",
+                "LINGLING_ROTATE_BIN": str(rotate),
+            },
+        )
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "halo"}],
+        }
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 400, data[:500])
+        message = json.loads(data)["error"]["message"]
+        self.assertIn("dihentikan", message)
+        calls = read_events(args_log)
+        self.assertEqual(calls, [["next", "--reason", "bridge-limit"]])
+        self.assertEqual(len(self.requests), 2)
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data_state["active"], "laneB")
+        self.assertEqual(data_state["spent"], [])
+
+        # Request berikutnya masih 429; breaker tetap mencegah rotasi/spend.
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 400, data[:500])
+        self.assertEqual(len(read_events(args_log)), 1)
+        self.assertEqual(len(self.requests), 3)
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data_state["active"], "laneB")
+        self.assertEqual(data_state["spent"], [])
+
+    def test_proven_lane_is_spent_on_real_429(self) -> None:
+        def responder(count, _body, _headers):
+            if count == 2:
+                payload = {
+                    "type": "error",
+                    "error": {
+                        "type": "FreeUsageLimitError",
+                        "message": "Free usage limit reached. Free models work in OpenCode",
+                    },
+                }
+                return (429, {"Content-Type": "application/json"}, json.dumps(payload))
+            payload = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "OK" + str(count),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+            }
+            return (200, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(port, {"LINGLING_ROTATE_BIN": str(rotate)})
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "halo"}],
+        }
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        self.assertEqual(json.loads(data)["content"][0]["text"], "OK3")
+        calls = read_events(args_log)
+        self.assertEqual(
+            calls, [["next", "--spend", "--reason", "bridge-limit"]]
+        )
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data_state["active"], "laneB")
+        self.assertEqual(data_state["spent"], ["laneA"])
+
+    def test_client_abort_does_not_rotate_or_report_lane_error(self) -> None:
+        received = threading.Event()
+
+        def responder(_count, _body, _headers):
+            received.set()
+            time.sleep(0.8)
+            payload = {
+                "type": "error",
+                "error": {
+                    "type": "FreeUsageLimitError",
+                    "message": "Free usage limit reached. Free models work in OpenCode",
+                },
+            }
+            return (429, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(
+            port,
+            {
+                "LINGLING_BRIDGE_MAX_ROTATIONS": "1",
+                "LINGLING_ROTATE_BIN": str(rotate),
+            },
+        )
+        body = json.dumps(
+            {
+                "model": "opencode/test-free",
+                "stream": True,
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "halo"}],
+            }
+        ).encode("utf-8")
+        sock = socket.create_connection(("127.0.0.1", self.bridge_port), timeout=5)
+        request = (
+            b"POST /v1/messages HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: "
+            + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n"
+            + body
+        )
+        sock.sendall(request)
+        self.assertTrue(received.wait(3), "upstream tidak menerima request")
+        time.sleep(0.15)
+        sock.close()  # mensimulasikan Ctrl+C / klien memutus request
+        time.sleep(1.2)
+        self.assertFalse(
+            args_log.exists() and args_log.read_text(encoding="utf-8").strip(),
+            "pembatalan klien tidak boleh merotasi lane",
+        )
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data_state["active"], "laneA")
+        self.assertEqual(data_state["spent"], [])
 
 
 def subprocess_result(returncode: int, stdout: str):

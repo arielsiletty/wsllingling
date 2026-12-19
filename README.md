@@ -17,8 +17,7 @@ sudo bash bin/setup-wsl.sh --config /path/ke/tunnel.conf --prefix 2001:db8:1234:
 bin/lingling
 ```
 
-Tanpa argumen 
-opsi2
+Tanpa argumen akan muncul menu (TUI, OC Mini, Claude). Opsi lain:
 
 ```bash
 bin/lingling-wsl run -- mini

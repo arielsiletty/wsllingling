@@ -193,8 +193,8 @@ def _manager(settings: Settings, log: EventLog) -> LaneManager:
 def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[str]) -> int:
     if not interface_up(settings):
         print(
-            f"lingling-wsl: interface {settings.interface} belum aktif. "
-            "Jalankan: sudo wg-quick up wg0 (atau bin/setup-wsl.sh)",
+            f"lingling-wsl: tunnel {settings.interface} belum aktif. "
+            f"Nyalakan dulu: sudo wg-quick up {settings.interface}",
             file=sys.stderr,
         )
         return 1
@@ -254,8 +254,11 @@ def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[s
     print(f"lingling-wsl: log {settings.route_log}", flush=True)
 
     stop_event = threading.Event()
+    stop_signum: list[int] = []
 
-    def _signal(_signum, _frame):
+    def _signal(signum, _frame):
+        if not stop_signum:
+            stop_signum.append(signum)
         stop_event.set()
 
     old_int = signal.signal(signal.SIGINT, _signal)
@@ -290,22 +293,48 @@ def run_session(settings: Settings, launch_opencode: bool, opencode_args: list[s
                 child = subprocess.Popen(cmd, env=env)
             while child.poll() is None and not stop_event.is_set():
                 time.sleep(0.2)
-            if child.poll() is None:
+            if stop_event.is_set() and child.poll() is None:
+                # Ctrl+C / SIGTERM: hentikan child dengan tenang, jangan biarkan
+                # ia mengulang request ke bridge/proxy yang ikut dimatikan.
                 child.terminate()
                 try:
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     child.kill()
-            exit_code = int(child.returncode or 0)
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.SubprocessError:
+                        pass
+            if stop_signum:
+                exit_code = 128 + int(stop_signum[0])
+            else:
+                code = child.returncode
+                exit_code = 0 if code is None else int(code)
         else:
             while not stop_event.is_set():
                 time.sleep(0.2)
+            if stop_signum:
+                exit_code = 128 + int(stop_signum[0])
     except (RuntimeError, OSError) as exc:
         print(f"lingling-wsl: {exc}", file=sys.stderr)
         exit_code = 1
+    except KeyboardInterrupt:
+        if stop_signum:
+            exit_code = 128 + int(stop_signum[0])
+        else:
+            exit_code = 130
     finally:
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+                child.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    child.kill()
+                except OSError:
+                    pass
         if claude_stack is not None:
             claude_stack.stop()
         watcher.stop()

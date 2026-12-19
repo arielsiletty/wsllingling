@@ -117,6 +117,15 @@ class Watcher:
         self.switch_offset = 0
         self.switch_partial = b""
         self.last_switch_rotate = -1e9
+        # Circuit breaker: jangan merotasi/menghabiskan lane beruntun karena
+        # 429 global atau 429 yang dipicu isi request. Reset setelah request
+        # sukses (done non-error) atau rotasi manual.
+        try:
+            max_limits = int(os.environ.get("LINGLING_MAX_LIMIT_ROTATIONS") or 1)
+        except ValueError:
+            max_limits = 1
+        self.max_limit_rotations = max(0, max_limits)
+        self.consecutive_limit_rotations = 0
         self._init_switch_cursor()
         self.served: dict[str, int] = dict(
             state.load(manager.state_path).get("served") or {}
@@ -144,6 +153,35 @@ class Watcher:
         self.switch_offset = info.st_size
         self.switch_partial = b""
 
+    def _limit_rotate(self, lane: str, message: str, source: str) -> bool:
+        """Catat limit lalu rotasi terbatas; hanya spend lane yang terbukti."""
+        now = time.monotonic()
+        # Banyak sesi/agen bisa terkena limit di lane yang sama hampir
+        # bersamaan; satu rotasi sudah cukup. Sinyal dari retry setelah lane
+        # baru datang lagi setelah jeda retry, jadi tidak ikut terbuang.
+        if now - self.last_switch_rotate < self.switch_debounce:
+            return False
+        self.last_switch_rotate = now
+        self.log.emit("limit", lane=lane, note=message, source=source)
+        proven = int(self.served.get(lane, 0)) > 0
+        if lane != self.active:
+            if proven:
+                self.manager.mark_spent(lane)
+            return False
+        if self.consecutive_limit_rotations >= self.max_limit_rotations:
+            self.log.emit(
+                "wall",
+                lane=lane,
+                note=(
+                    "limit berulang tanpa request sukses; rotasi otomatis "
+                    "dihentikan agar lane tidak habis"
+                ),
+            )
+            return False
+        new_lane = self._rotate(lane, "limit", spend_old=proven)
+        self.consecutive_limit_rotations += 1
+        return new_lane != lane
+
     def _handle_switch(self, record: dict) -> None:
         message = str(
             record.get("message")
@@ -151,17 +189,7 @@ class Watcher:
             or record.get("type")
             or "Free usage limit"
         )
-        now = time.monotonic()
-        # Banyak sesi/agen bisa terkena limit di lane yang sama hampir
-        # bersamaan; satu rotasi sudah cukup. Sinyal dari retry setelah lane
-        # baru datang lagi setelah jeda retry, jadi tidak ikut terbuang.
-        if now - self.last_switch_rotate < self.switch_debounce:
-            return
-        self.last_switch_rotate = now
-        old = self.active
-        self.log.emit("limit", lane=old, note=message, source="plugin")
-        self.manager.mark_spent(old)
-        self._rotate(old, "limit", spend_old=True)
+        self._limit_rotate(self.active, message, "plugin")
 
     def _drain_switch(self) -> None:
         try:
@@ -234,6 +262,7 @@ class Watcher:
                 self._set_active(lane)
             return
         if current != self.active:
+            self.consecutive_limit_rotations = 0
             self._set_active(current)
 
     # --- database cursor --------------------------------------------------
@@ -310,10 +339,7 @@ class Watcher:
         if error is not None:
             if mid not in self.hits:
                 self.hits.add(mid)
-                self.log.emit("limit", lane=lane, note=message)
-                self.manager.mark_spent(lane)
-                if lane == self.active:
-                    self._rotate(lane, "limit", spend_old=True)
+                self._limit_rotate(lane, message, "db")
 
         completed = times.get("completed")
         if completed and mid not in self.done:
@@ -329,6 +355,7 @@ class Watcher:
             if data.get("finish") != "error":
                 count = self.manager.serve_done(lane)
                 self.served[lane] = count
+                self.consecutive_limit_rotations = 0
                 self._after_done(lane)
 
     def _after_done(self, lane: str) -> None:
