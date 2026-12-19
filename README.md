@@ -18,8 +18,7 @@ bin/lingling
 ```
 
 Tanpa argumen 
-
-Atau jalankan langsung:
+opsi2
 
 ```bash
 bin/lingling-wsl run -- mini
