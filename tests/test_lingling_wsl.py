@@ -1106,6 +1106,8 @@ class Opencode2ApiTests(unittest.TestCase):
                 self.assertEqual(env["LINGLING_OC2_FREE_COMPAT"], "1")
                 self.assertEqual(env["LINGLING_PROJECT_ID"], claude.hashlib.sha1(os.getcwd().encode()).hexdigest())
                 self.assertTrue(env["LINGLING_OPENCODE_VERSION"])
+                self.assertIn("lingling-rotate", env["LINGLING_ROTATE_BIN"])
+                self.assertEqual(env["LINGLING_OC2_MAX_ROTATIONS"], "1")
                 self.assertNotIn("OPENCODE_UPSTREAM_API_KEY", env)
             finally:
                 stack.stop()
@@ -1191,6 +1193,112 @@ class Opencode2ApiTests(unittest.TestCase):
                 finally:
                     stack.stop()
                     self.assertIsNone(stack.relay_proc)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=2)
+
+    def test_opencode2api_relay_rotates_lane_on_429(self) -> None:
+        binary = Path(os.environ.get("LINGLING_OC2_BINARY", str(ROOT / "bin" / "opencode2api-serve")))
+        if not binary.is_file():
+            self.skipTest("opencode2api-serve not installed")
+        received = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                received.append((self.path, body))
+                if len(received) == 1:
+                    payload = json.dumps({
+                        "error": {"message": "FreeUsageLimitError", "type": "rate_limit_error"}
+                    }).encode()
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                chunks = [
+                    {"id": "chatcmpl-test", "choices": [{"index": 0, "delta": {"content": "ok"}}]},
+                    {"id": "chatcmpl-test", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 1}},
+                ]
+                payload = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path = root / "route-state.json"
+                marker = root / "rotate-args.jsonl"
+                state_path.write_text(json.dumps({
+                    "reset": "2099-01-01", "spent": [], "served": {"lane-a": 1},
+                    "last": "lane-a", "active": "lane-a", "active_since": None,
+                }))
+                rotate = root / "fake-rotate"
+                rotate.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "with open(os.environ['ROTATE_MARKER'], 'a') as f:\n"
+                    "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "p = os.environ['LINGLING_STATE_PATH']\n"
+                    "data = json.load(open(p))\n"
+                    "data['spent'] = sorted(set(data.get('spent', []) + ['lane-a']))\n"
+                    "data['active'] = 'lane-b'\n"
+                    "data['last'] = 'lane-b'\n"
+                    "json.dump(data, open(p, 'w'))\n"
+                )
+                rotate.chmod(0o755)
+                with mock.patch.dict(os.environ, {
+                    "LINGLING_CLAUDE_BRIDGE": "opencode2api",
+                    "LINGLING_OC2_BINARY": str(binary),
+                    "LINGLING_OC2_UPSTREAM": "http://model.example.invalid/v1",
+                    "LINGLING_OC2_API_KEY": "",
+                    "LINGLING_OC2_CONTEXT_TOKENS": "1000000",
+                    "LINGLING_STATE_PATH": str(state_path),
+                    "LINGLING_ROTATE_BIN": str(rotate),
+                    "LINGLING_ROTATE_SYNC_MS": "0",
+                    "LINGLING_OC2_MAX_ROTATIONS": "1",
+                    "ROTATE_MARKER": str(marker),
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "",
+                }):
+                    stack = claude.ClaudeStack(None, "test-model", f"http://127.0.0.1:{proxy.server_port}")
+                    stack.log_path = root / "bridge.log"
+                    body = {
+                        "model": "test-model", "stream": True, "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }
+                    try:
+                        stack.start()
+                        conn = http.client.HTTPConnection("127.0.0.1", stack.port, timeout=30)
+                        conn.request("POST", "/v1/messages", json.dumps(body), headers={
+                            "Content-Type": "application/json",
+                            "x-api-key": stack.env["ANTHROPIC_API_KEY"],
+                            "anthropic-version": "2023-06-01",
+                        })
+                        response = conn.getresponse()
+                        data = response.read().decode()
+                        conn.close()
+                        self.assertEqual(response.status, 200, data[:1000])
+                        self.assertEqual(len(received), 2)
+                        calls = [json.loads(line) for line in marker.read_text().splitlines() if line.strip()]
+                        self.assertEqual(len(calls), 1)
+                        self.assertIn("next", calls[0])
+                        self.assertIn("--spend", calls[0])
+                        self.assertIn("opencode2api-limit", calls[0])
+                    finally:
+                        stack.stop()
+                        self.assertIsNone(stack.relay_proc)
         finally:
             proxy.shutdown()
             proxy.server_close()

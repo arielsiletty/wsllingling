@@ -191,6 +191,16 @@ class ClaudeStack:
                 "LINGLING_OPENCODE_VERSION"
             ) or _opencode_version(),
         })
+        # Relay menu 4 memakai mekanisme rotasi lane yang sama dengan menu 3.
+        env.setdefault(
+            "LINGLING_ROTATE_BIN",
+            os.environ.get("LINGLING_ROTATE_BIN", str(ROOT / "bin" / "lingling-rotate")),
+        )
+        env.setdefault("LINGLING_ROTATE_SYNC_MS", "1100")
+        env.setdefault("LINGLING_OC2_MAX_ROTATIONS", "1")
+        if self.settings is not None:
+            env.setdefault("LINGLING_STATE_PATH", str(self.settings.state_path))
+
         for key in ("OPENCODE_UPSTREAM_API_KEY", "BRIDGE_UPSTREAM_API_KEY"):
             env.pop(key, None)
         if os.environ.get("LINGLING_OC2_API_KEY"):
