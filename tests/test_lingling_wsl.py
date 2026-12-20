@@ -1974,7 +1974,7 @@ class BridgeTests(unittest.TestCase):
             "messages": [{"role": "user", "content": "halo"}],
         }
         status, data = self.post_messages(body)
-        self.assertEqual(status, 400, data[:500])
+        self.assertEqual(status, 429, data[:500])
         message = json.loads(data)["error"]["message"]
         self.assertIn("dihentikan", message)
         calls = read_events(args_log)
@@ -1984,14 +1984,110 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(data_state["active"], "laneB")
         self.assertEqual(data_state["spent"], [])
 
-        # Request berikutnya masih 429; breaker tetap mencegah rotasi/spend.
+        # Request berikutnya masih 429; breaker mencegah rotasi/spend selama cooldown.
         status, data = self.post_messages(body)
-        self.assertEqual(status, 400, data[:500])
+        self.assertEqual(status, 429, data[:500])
         self.assertEqual(len(read_events(args_log)), 1)
         self.assertEqual(len(self.requests), 3)
         data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(data_state["active"], "laneB")
         self.assertEqual(data_state["spent"], [])
+
+    def test_breaker_recovers_after_cooldown_and_rotates(self) -> None:
+        def responder(_count, _body, _headers):
+            payload = {
+                "type": "error",
+                "error": {
+                    "type": "FreeUsageLimitError",
+                    "message": "Free usage limit reached. Free models work in OpenCode",
+                },
+            }
+            return (429, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(
+            port,
+            {
+                "LINGLING_BRIDGE_MAX_ROTATIONS": "1",
+                "LINGLING_BRIDGE_BREAKER_COOLDOWN_MS": "80",
+                "LINGLING_ROTATE_BIN": str(rotate),
+            },
+        )
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "halo"}],
+        }
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 429, data[:500])
+        self.assertEqual(len(read_events(args_log)), 1)
+        self.assertEqual(len(self.requests), 2)
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data_state["active"], "laneB")
+
+        # Setelah cooldown breaker setengah terbuka dan boleh rotasi lagi.
+        time.sleep(0.12)
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 429, data[:500])
+        self.assertEqual(len(read_events(args_log)), 2)
+        data_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(data_state["active"], "laneB")
+        self.assertEqual(data_state["spent"], [])
+
+    def test_breaker_resets_after_success(self) -> None:
+        def responder(count, _body, _headers):
+            if count in (1, 2, 4):
+                payload = {
+                    "type": "error",
+                    "error": {
+                        "type": "FreeUsageLimitError",
+                        "message": "Free usage limit reached. Free models work in OpenCode",
+                    },
+                }
+                return (429, {"Content-Type": "application/json"}, json.dumps(payload))
+            payload = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+            }
+            return (200, {"Content-Type": "application/json"}, json.dumps(payload))
+
+        port = self.start_mock(responder)
+        args_log = self.dir / "rotate-args.log"
+        rotate = self.write_rotate_script("fake-rotate", args_log)
+        self.start_bridge(
+            port,
+            {
+                "LINGLING_BRIDGE_MAX_ROTATIONS": "1",
+                "LINGLING_BRIDGE_BREAKER_COOLDOWN_MS": "60000",
+                "LINGLING_ROTATE_BIN": str(rotate),
+            },
+        )
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "halo"}],
+        }
+        # Request 1: 429 lalu rotasi A->B, retry 429 lalu breaker.
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 429, data[:500])
+        self.assertEqual(len(read_events(args_log)), 1)
+        # Request 2: masih dalam cooldown; B menjawab 200 -> breaker reset.
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        self.assertEqual(len(read_events(args_log)), 1)
+        # Request 3: 429 di B boleh rotasi lagi karena breaker sudah reset.
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        self.assertEqual(len(read_events(args_log)), 2)
 
     def test_proven_lane_is_spent_on_real_429(self) -> None:
         def responder(count, _body, _headers):
