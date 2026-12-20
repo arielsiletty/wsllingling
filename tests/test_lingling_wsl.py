@@ -1638,6 +1638,132 @@ class BridgeTests(unittest.TestCase):
             {"file_path": "/tmp/x", "old_string": "a", "new_string": "b"},
         )
 
+    def test_upstream_always_streams_and_valid_opencode_session_id(self) -> None:
+        seen_headers: list[dict] = []
+
+        def responder(_count, _body, headers):
+            seen_headers.append(dict(headers))
+            chunks = [
+                {"choices": [{"delta": {"content": "done"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_2",
+                                        "function": {
+                                            "name": "edit",
+                                            "arguments": '{"path":"/tmp/x","old_',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {
+                                            "arguments": 'text":"a","new_text":"b"}'
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+                },
+            ]
+            payload = "".join(
+                f"data: {json.dumps(chunk)}\n\n" for chunk in chunks
+            ) + "data: [DONE]\n\n"
+            return (200, {"Content-Type": "text/event-stream"}, payload)
+
+        port = self.start_mock(responder)
+        self.start_bridge(port)
+        body = {
+            "model": "opencode/test-free",
+            "stream": False,
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "tolong edit"}],
+            "tools": [
+                {
+                    "name": "Edit",
+                    "description": "Edit a file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"},
+                        },
+                    },
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "Edit"},
+        }
+        status, data = self.post_messages(body)
+        self.assertEqual(status, 200, data[:500])
+        upstream = self.requests[-1]
+        # Gateway menolak stream:false (429), jadi upstream harus selalu stream.
+        self.assertIs(upstream["stream"], True)
+        self.assertEqual(upstream["stream_options"], {"include_usage": True})
+        # Request non-streaming klien tetap dirakit dari SSE upstream.
+        result = json.loads(data)
+        self.assertEqual(result["content"][0], {"type": "text", "text": "done"})
+        tool = result["content"][1]
+        self.assertEqual(tool["type"], "tool_use")
+        self.assertEqual(tool["name"], "Edit")
+        self.assertEqual(
+            tool["input"],
+            {"file_path": "/tmp/x", "old_string": "a", "new_string": "b"},
+        )
+        self.assertEqual(result["stop_reason"], "tool_use")
+        self.assertEqual(result["usage"], {"input_tokens": 12, "output_tokens": 6})
+
+        # Session ID harus format OpenCode asli (timestamp+counter hex + 14 base62),
+        # bukan hex acak; gateway 429 untuk ID yang strukturnya salah.
+        now_ms = int(time.time() * 1000)
+        sids = []
+        for headers in seen_headers:
+            lowered = {k.lower(): v for k, v in headers.items()}
+            sid = lowered.get("x-opencode-session", "")
+            self.assertRegex(sid, r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+            for key in (
+                "x-opencode-session-id",
+                "x-session-affinity",
+                "x-session-id",
+            ):
+                self.assertEqual(lowered.get(key), sid)
+            inverted = int(sid[4:16], 16)
+            original_low48 = ((1 << 48) - 1) ^ inverted
+            ts_low36 = original_low48 >> 12
+            counter = original_low48 & 0xFFF
+            self.assertGreaterEqual(counter, 1)
+            diff = ((now_ms & ((1 << 36) - 1)) - ts_low36) % (1 << 36)
+            self.assertLess(min(diff, (1 << 36) - diff), 10000)
+            sids.append(sid)
+
+        # Request berikutnya memakai ID baru, bukan mengulang ID yang sama.
+        status, _ = self.post_messages(body)
+        self.assertEqual(status, 200)
+        sids = []
+        for headers in seen_headers[:2]:
+            lowered = {k.lower(): v for k, v in headers.items()}
+            sids.append(lowered.get("x-opencode-session"))
+        self.assertEqual(len(sids), 2)
+        self.assertNotEqual(sids[0], sids[1])
+
     def test_injects_synthetic_read_tool_when_missing(self) -> None:
         def responder(_count, _body, _headers):
             payload = {
