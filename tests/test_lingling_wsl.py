@@ -840,6 +840,18 @@ class LauncherTests(unittest.TestCase):
             [launcher.CLAUDE_SENTINEL, launcher.DEFAULT_FREE_MODEL],
         )
 
+    def test_opencode2api_menu_uses_free_model_picker_without_configuration(self) -> None:
+        models = ["opencode/deepseek-v4.1-flash-free", "opencode/nemotron-3.5-lightning-free"]
+        with mock.patch.dict(os.environ, {"LINGLING_OC2_MODEL": "", "LINGLING_OC2_UPSTREAM": ""}), \
+             mock.patch.object(launcher, "choose_interface", return_value=launcher.MODE_CLAUDE_OC2), \
+             mock.patch.object(launcher, "find_opencode", return_value="opencode"), \
+             mock.patch.object(launcher, "fetch_free_models", return_value=models), \
+             mock.patch.object(launcher, "choose_free_model", return_value=models[1]) as picker, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launcher.main(), 0)
+        picker.assert_called_once_with(models)
+        self.assertEqual(out.getvalue().strip(), "__claude_oc2__ opencode/nemotron-3.5-lightning-free")
+
     def test_choose_interface_claude(self) -> None:
         err = io.StringIO()
         for answer in ("3", "claude", "claude code", "CC"):
@@ -1053,7 +1065,7 @@ class ClaudeStackTests(unittest.TestCase):
             self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", env)
             self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
             self.assertEqual(
-                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576"
+                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "71600"
             )
             self.assertIn("localhost", env["NO_PROXY"])
             self.assertIn("127.0.0.1", env["NO_PROXY"])
@@ -1061,6 +1073,128 @@ class ClaudeStackTests(unittest.TestCase):
             self.assertIn("example.com", env["NO_PROXY"])
             self.assertEqual(env["NO_PROXY"], env["no_proxy"])
             self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000")
+
+
+class Opencode2ApiTests(unittest.TestCase):
+    def test_default_upstream_uses_official_endpoint(self) -> None:
+        binary = Path(os.environ.get("LINGLING_OC2_BINARY", str(ROOT / "bin" / "opencode2api-serve")))
+        if not binary.is_file():
+            self.skipTest("opencode2api-serve not installed")
+        with mock.patch.dict(os.environ, {"LINGLING_CLAUDE_BRIDGE": "opencode2api", "LINGLING_OC2_BINARY": str(binary), "LINGLING_OC2_UPSTREAM": ""}):
+            stack = claude.ClaudeStack(None, "opencode/deepseek-v4.1-flash-free", "http://127.0.0.1:8787")
+            try:
+                command, _ = stack._opencode2api_command({})
+                self.assertEqual(command[command.index("--upstream-base-url") + 1], claude.OC2_DEFAULT_UPSTREAM)
+                self.assertEqual(command[command.index("--model") + 1], "opencode/deepseek-v4.1-flash-free")
+            finally:
+                stack.stop()
+
+    def test_opencode2api_command_enables_free_compat_env(self) -> None:
+        binary = Path(os.environ.get("LINGLING_OC2_BINARY", str(ROOT / "bin" / "opencode2api-serve")))
+        if not binary.is_file():
+            self.skipTest("opencode2api-serve not installed")
+        with mock.patch.dict(os.environ, {
+            "LINGLING_CLAUDE_BRIDGE": "opencode2api",
+            "LINGLING_OC2_BINARY": str(binary),
+            "LINGLING_OC2_UPSTREAM": "",
+            "LINGLING_OC2_API_KEY": "",
+        }):
+            stack = claude.ClaudeStack(None, "opencode/deepseek-v4.1-flash-free", "http://127.0.0.1:8787")
+            try:
+                env: dict[str, str] = {}
+                stack._opencode2api_command(env)
+                self.assertEqual(env["LINGLING_OC2_FREE_COMPAT"], "1")
+                self.assertEqual(env["LINGLING_PROJECT_ID"], claude.hashlib.sha1(os.getcwd().encode()).hexdigest())
+                self.assertTrue(env["LINGLING_OPENCODE_VERSION"])
+                self.assertNotIn("OPENCODE_UPSTREAM_API_KEY", env)
+            finally:
+                stack.stop()
+
+    def test_menu_and_proxy_preserve_large_tool_results(self) -> None:
+        binary = Path(os.environ.get("LINGLING_OC2_BINARY", str(ROOT / "bin" / "opencode2api-serve")))
+        if not binary.is_file():
+            self.skipTest("opencode2api-serve not installed")
+        self.assertEqual(launcher.choose_interface(lambda _prompt: "4", output=io.StringIO()), launcher.MODE_CLAUDE_OC2)
+        self.assertEqual(launcher.build_launch_args(launcher.MODE_CLAUDE_OC2, model="test-model"), [launcher.CLAUDE_OC2_SENTINEL, "test-model"])
+        received = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                received.append((self.path, body))
+                chunks = [
+                    {"id": "chatcmpl-test", "choices": [{"index": 0, "delta": {"reasoning_content": "Need to edit."}}]},
+                    {"id": "chatcmpl-test", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_edit", "type": "function", "function": {"name": "Edit", "arguments": '{"file_path":"/tmp/a","old_string":"before","new_string":"after"}'}}]}}]},
+                    {"id": "chatcmpl-test", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 65000, "completion_tokens": 20}},
+                ]
+                response = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "LINGLING_CLAUDE_BRIDGE": "opencode2api",
+                "LINGLING_OC2_BINARY": str(binary),
+                "LINGLING_OC2_UPSTREAM": "http://model.example.invalid/v1",
+                "LINGLING_OC2_API_KEY": "",
+                "LINGLING_OC2_CONTEXT_TOKENS": "1000000",
+                "LINGLING_OC2_MAX_INPUT_CHARS": "1000000",
+                "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "",
+            }):
+                stack = claude.ClaudeStack(None, "test-model", f"http://127.0.0.1:{proxy.server_port}")
+                stack.log_path = Path(tmp) / "bridge.log"
+                large = "head\n" + "middle code line\n" * 14000 + "tail"
+                fresh = "before\nexact fresh content\n"
+                body = {
+                    "model": "test-model", "stream": True, "max_tokens": 1024,
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "messages": [
+                        {"role": "user", "content": "Fix the failing test"},
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "read both files", "signature": "sig"},
+                            {"type": "tool_use", "id": "a", "name": "Read", "input": {"file_path": "/tmp/a"}},
+                            {"type": "tool_use", "id": "b", "name": "Read", "input": {"file_path": "/tmp/b"}}]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": large},
+                            {"type": "tool_result", "tool_use_id": "b", "content": fresh}]},
+                    ],
+                    "tools": [{"name": "Edit", "description": "Edit file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}}}}],
+                }
+                try:
+                    stack.start()
+                    self.assertIsNotNone(stack.relay_proc)
+                    self.assertIsNone(stack.relay_proc.poll())
+                    self.assertEqual(stack.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000")
+                    conn = http.client.HTTPConnection("127.0.0.1", stack.port, timeout=30)
+                    conn.request("POST", "/v1/messages", json.dumps(body), headers={"Content-Type": "application/json", "x-api-key": stack.env["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"})
+                    response = conn.getresponse()
+                    data = response.read().decode()
+                    self.assertEqual(response.status, 200, data[:1000])
+                    conn.close()
+                    self.assertIn("tool_use", data)
+                    self.assertIn("Edit", data)
+                    self.assertIn("thinking", data)
+                    self.assertEqual(len(received), 1)
+                    path, forwarded = received[0]
+                    self.assertEqual(path, "http://model.example.invalid/v1/chat/completions")
+                    results = [m["content"] for m in forwarded["messages"] if m["role"] == "tool"]
+                    self.assertEqual(results, [large, fresh])
+                    assistant = next(m for m in forwarded["messages"] if m["role"] == "assistant")
+                    self.assertEqual(assistant.get("reasoning_content"), "read both files")
+                finally:
+                    stack.stop()
+                    self.assertIsNone(stack.relay_proc)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=2)
 
 
 class ShutdownTests(unittest.TestCase):
@@ -1371,6 +1505,43 @@ class BridgeTests(unittest.TestCase):
             if event and payload is not None:
                 events.append((event, payload))
         return events
+
+    def test_reasoning_round_trip_in_streaming_and_nonstreaming(self) -> None:
+        def responder(_count, _body, _headers):
+            chunks = [
+                {"choices": [{"delta": {"reasoning_content": "inspect source"}}]},
+                {"choices": [{"delta": {"reasoning_content": " then edit"}}]},
+                {"choices": [{"delta": {"content": "ready"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+            data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            return 200, {"Content-Type": "text/event-stream"}, data
+
+        self.start_bridge(self.start_mock(responder))
+        body = {"model": "test-model", "max_tokens": 128, "messages": [
+            {"role": "user", "content": "fix test"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "previous reasoning"},
+                {"type": "tool_use", "id": "call_read", "name": "Read", "input": {"file_path": "/tmp/a"}},
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_read", "content": "source code"}]},
+        ]}
+        status, data = self.post_messages({**body, "stream": True})
+        self.assertEqual(status, 200, data[:500])
+        events = self.parse_sse(data)
+        blocks = [ev["content_block"]["type"] for name, ev in events if name == "content_block_start"]
+        self.assertEqual(blocks, ["thinking", "text"])
+        thinking = "".join(ev["delta"]["thinking"] for name, ev in events if name == "content_block_delta" and ev["delta"]["type"] == "thinking_delta")
+        self.assertEqual(thinking, "inspect source then edit")
+        status, data = self.post_messages({**body, "stream": False})
+        self.assertEqual(status, 200, data[:500])
+        self.assertEqual(json.loads(data)["content"], [
+            {"type": "thinking", "thinking": "inspect source then edit"},
+            {"type": "text", "text": "ready"},
+        ])
+        for request in self.requests:
+            assistant = next(m for m in request["messages"] if m["role"] == "assistant")
+            self.assertEqual(assistant["reasoning_content"], "previous reasoning")
 
     def test_streaming_system_tools_and_tool_use_mapping(self) -> None:
         def responder(_count, _body, _headers):
@@ -2075,6 +2246,53 @@ class BridgeTests(unittest.TestCase):
         serialized = json.dumps(upstream)
         self.assertIn("pertanyaan terakhir", serialized)
         self.assertFalse(args_log.exists(), "payload besar tidak boleh memicu rotasi lane")
+
+    def test_latest_parallel_tool_results_survive_large_history(self) -> None:
+        def responder(_count, _body, _headers):
+            return (200, {"Content-Type": "application/json"}, json.dumps({
+                "choices": [{"message": {"role": "assistant", "content": "OK"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            }))
+
+        self.start_bridge(self.start_mock(responder), {
+            "LINGLING_BRIDGE_MAX_INPUT_CHARS": "8000",
+        })
+        def exchange(ids, outputs):
+            return [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": tool_id, "name": "Read",
+                     "input": {"file_path": "/tmp/example", "offset": 169}}
+                    for tool_id in ids]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_id, "content": output}
+                    for tool_id, output in zip(ids, outputs)]},
+            ]
+
+        latest = ["start\n" + "middle line\n" * 120 + "end", "second output" * 100]
+        messages = [{"role": "user", "content": "Fix the failing tests"}]
+        for i in range(20):
+            messages.extend(exchange([f"old_{i}"], ["old result" * 1000]))
+        messages.extend(exchange(["fresh_1", "fresh_2"], latest))
+        messages[-1]["content"].append({"type": "text", "text": "A harness reminder"})
+        status, data = self.post_messages({"messages": messages, "max_tokens": 64})
+        self.assertEqual(status, 200, data[:500])
+        upstream = self.requests[-1]
+        self.assertLessEqual(string_chars(upstream), 8000)
+        forwarded = upstream["messages"]
+        results = {m["tool_call_id"]: m["content"] for m in forwarded if m["role"] == "tool"}
+        self.assertEqual(results, dict(zip(["fresh_1", "fresh_2"], latest)))
+        self.assertIn("Fix the failing tests", json.dumps(forwarded))
+        self.assertIn("Context notice", forwarded[0]["content"])
+        calls = {call["id"] for m in forwarded for call in m.get("tool_calls", [])}
+        self.assertEqual(calls, set(results))
+        self.assertGreater(json.loads(data)["usage"]["input_tokens"], 8000 // 4)
+
+        messages[-1]["content"][0]["content"] = "X" * 9000
+        status, data = self.post_messages({"messages": messages, "max_tokens": 64})
+        self.assertEqual(status, 400, data[:500])
+        self.assertIn("8000", json.loads(data)["error"]["message"])
+        self.assertEqual(len(self.requests), 1)
 
     def test_repeated_429_trips_breaker_without_spending_lanes(self) -> None:
         def responder(_count, _body, _headers):

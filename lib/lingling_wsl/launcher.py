@@ -16,7 +16,9 @@ from .cli import find_opencode
 MODE_TUI = "tui"
 MODE_MINI = "mini"
 MODE_CLAUDE = "claude"
+MODE_CLAUDE_OC2 = "claude-oc2"
 CLAUDE_SENTINEL = "__claude__"
+CLAUDE_OC2_SENTINEL = "__claude_oc2__"
 SESSION_LIMIT = 30
 DEFAULT_FREE_MODEL = "opencode/deepseek-v4.1-flash-free"
 FALLBACK_FREE_MODELS = [
@@ -188,8 +190,9 @@ def choose_interface(
     print("  1) TUI (opencode)", file=output)
     print("  2) OC Mini (opencode mini)", file=output)
     print("  3) Claude (Claude Code lewat bridge)", file=output)
+    print("  4) Claude (opencode2api)", file=output)
     while True:
-        raw = _ask("Pilihan [1/2/3] (default 2): ", output, stdin, input_fn)
+        raw = _ask("Pilihan [1/2/3/4] (default 2): ", output, stdin, input_fn)
         choice = raw.strip().lower()
         if choice in ("", "2", "mini", "oc mini", "oc-mini", "minimal"):
             return MODE_MINI
@@ -197,8 +200,10 @@ def choose_interface(
             return MODE_TUI
         if choice in ("3", "claude", "claude code", "claude-code", "cc"):
             return MODE_CLAUDE
+        if choice in ("4", "claude-oc2", "opencode2api"):
+            return MODE_CLAUDE_OC2
         print(
-            "Pilihan tidak valid. Masukkan 1 (TUI), 2 (OC Mini), atau 3 (Claude).",
+            "Pilihan tidak valid. Masukkan 1, 2, 3, atau 4.",
             file=output,
         )
 
@@ -244,6 +249,8 @@ def build_launch_args(
     """
     if mode == MODE_CLAUDE:
         return [CLAUDE_SENTINEL, model or DEFAULT_FREE_MODEL]
+    if mode == MODE_CLAUDE_OC2:
+        return [CLAUDE_OC2_SENTINEL, model or DEFAULT_FREE_MODEL]
     args = [MODE_MINI if mode == MODE_MINI else MODE_TUI]
     if session_id:
         args.extend(["--session", session_id])
@@ -257,13 +264,17 @@ def main(argv: list[str] | None = None) -> int:
             binary = find_opencode()
         except RuntimeError:
             binary = None
-        if mode == MODE_CLAUDE:
-            models = (
-                fetch_free_models(binary)
-                if binary
-                else list(FALLBACK_FREE_MODELS)
-            )
-            model = choose_free_model(models)
+        if mode in (MODE_CLAUDE, MODE_CLAUDE_OC2):
+            model = None
+            if mode == MODE_CLAUDE_OC2:
+                model = os.environ.get("LINGLING_OC2_MODEL")
+                if not model and os.environ.get("LINGLING_OC2_UPSTREAM", "").strip():
+                    model = _ask("ID model upstream: ", sys.stderr, sys.stdin, None).strip()
+                    if not model:
+                        return 1
+            if not model:
+                models = fetch_free_models(binary) if binary else list(FALLBACK_FREE_MODELS)
+                model = choose_free_model(models)
             print(shlex.join(build_launch_args(mode, model=model)))
             return 0
         sessions: list[dict] = []

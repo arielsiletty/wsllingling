@@ -38,6 +38,12 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ "${LINGLING_NO_MENU:-0}" != "1" ]; then
   eval "set -- $picked"
 fi
 
+if [ "${1:-}" = "__claude_oc2__" ]; then
+  export LINGLING_CLAUDE_BRIDGE=opencode2api
+  shift
+  set -- __claude__ "$@"
+fi
+
 if [ "${1:-}" = "__claude__" ]; then
   shift
   MODEL="${1:-opencode/deepseek-v4.1-flash-free}"
