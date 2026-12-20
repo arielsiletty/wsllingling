@@ -1754,15 +1754,19 @@ class BridgeTests(unittest.TestCase):
             self.assertLess(min(diff, (1 << 36) - diff), 10000)
             sids.append(sid)
 
-        # Request berikutnya memakai ID baru, bukan mengulang ID yang sama.
-        status, _ = self.post_messages(body)
-        self.assertEqual(status, 200)
+        # Request berikutnya memakai session affinity yang sama (cache prompt
+        # tetap hit) dan max_tokens harness besar diteruskan tanpa dipotong 32k.
+        body2 = dict(body)
+        body2["max_tokens"] = 64000
+        status, data2 = self.post_messages(body2)
+        self.assertEqual(status, 200, data2[:500])
+        self.assertEqual(self.requests[-1]["max_completion_tokens"], 64000)
         sids = []
         for headers in seen_headers[:2]:
             lowered = {k.lower(): v for k, v in headers.items()}
             sids.append(lowered.get("x-opencode-session"))
         self.assertEqual(len(sids), 2)
-        self.assertNotEqual(sids[0], sids[1])
+        self.assertEqual(sids[0], sids[1])
 
     def test_injects_synthetic_read_tool_when_missing(self) -> None:
         def responder(_count, _body, _headers):
